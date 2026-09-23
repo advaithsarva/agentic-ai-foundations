@@ -1,13 +1,17 @@
 """Two agents in one file, per the assignment's two tasks:
 
-1. Episodic/semantic memory (`Memory`) -- a file-backed store of past
-   (user, agent) turns, retrieved by cosine similarity over a hashed
-   bag-of-words vector. Not Chroma/Qdrant: at a few hundred turns a linear
-   scan over a JSON file is single-digit milliseconds, and a real vector DB
-   buys nothing at that scale but a server process and a client library --
-   the same call this account's other repos make about FAISS/pgvector.
-   Swap `_embed` for a real encoder and `Memory` for a Chroma client without
-   touching anything else if the corpus ever outgrows this.
+1. Episodic/semantic memory -- persistent (user, agent) turns, retrieved by
+   similarity search. Two backends behind the same `add`/`search` interface,
+   picked automatically by `get_memory()`:
+     - `ChromaMemory`, a real `chromadb` PersistentClient collection, used
+       whenever `chromadb` is installed.
+     - `Memory`, a plain JSON file plus a linear cosine-similarity scan,
+       used when it isn't -- at a few hundred turns that scan is single-digit
+       milliseconds, so nothing about the *demo* needs a vector database.
+   Both use the same deterministic hashed bag-of-words vector (`_embed`) as
+   the embedding, so results are comparable between backends and nothing
+   here downloads a sentence-transformers model. Swap `_embed` for a real
+   encoder in either backend without touching the rest of the file.
 
 2. Reflexion self-correction (`reflexion_fix`) -- given a buggy function and
    test cases, run the tests, and if any fail, ask the model to patch the
@@ -86,10 +90,74 @@ class Memory:
                 for s, t in scored[:k]]
 
 
+CHROMA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chroma_store")
+
+
+class ChromaMemory:
+    """Same interface as `Memory`, backed by a real `chromadb`
+    PersistentClient collection instead of a hand-rolled JSON scan --
+    HNSW indexing, on-disk persistence, the actual vector-database engine
+    the assignment names, not a simulation of one."""
+
+    def __init__(self, path=CHROMA_DIR):
+        import chromadb
+        from chromadb import Documents, EmbeddingFunction, Embeddings
+
+        class HashEmbedding(EmbeddingFunction):
+            # Wraps this file's own deterministic `_embed` as Chroma's
+            # embedding function, so the collection needs no model
+            # download and stays comparable with the `Memory` fallback.
+            def __init__(self):
+                pass
+
+            def __call__(self, input: Documents) -> Embeddings:
+                return [_embed(t) for t in input]
+
+        self._client = chromadb.PersistentClient(path=path)
+        self._collection = self._client.get_or_create_collection(
+            name="agent_memory", embedding_function=HashEmbedding(),
+            metadata={"hnsw:space": "cosine"},
+        )
+
+    def add(self, role, text):
+        turn_id = str(self._collection.count())
+        self._collection.add(documents=[text], metadatas=[{"role": role}], ids=[turn_id])
+
+    def save(self):
+        pass  # PersistentClient writes through on every add(); nothing to flush
+
+    def search(self, query, k=3):
+        if self._collection.count() == 0:
+            return []
+        k = min(k, self._collection.count())
+        result = self._collection.query(query_texts=[query], n_results=k)
+        out = []
+        for text, meta, distance in zip(result["documents"][0], result["metadatas"][0],
+                                        result["distances"][0]):
+            out.append({"role": meta["role"], "text": text, "score": round(1 - distance, 4)})
+        return out
+
+
+def get_memory():
+    """ChromaMemory when chromadb is installed, the dependency-free Memory
+    otherwise -- same pattern as this file's model-caller selection: prefer
+    the real thing, degrade instead of crashing when it isn't available."""
+    try:
+        return ChromaMemory()
+    except ImportError:
+        print("[warn] chromadb not installed -- using the JSON-file memory "
+              "fallback instead of a real vector database.", file=sys.stderr)
+        return Memory()
+
+
 def memory_demo(reset=True):
-    if reset and os.path.exists(MEMORY_PATH):
-        os.remove(MEMORY_PATH)
-    mem = Memory()
+    if reset:
+        if os.path.exists(MEMORY_PATH):
+            os.remove(MEMORY_PATH)
+        if os.path.exists(CHROMA_DIR):
+            import shutil
+            shutil.rmtree(CHROMA_DIR)
+    mem = get_memory()
     mem.add("user", "My favourite programming language is Python.")
     mem.add("agent", "Noted -- Python it is.")
     mem.add("user", "I'm allergic to peanuts, please remember that for recipes.")

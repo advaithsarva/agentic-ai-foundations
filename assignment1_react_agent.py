@@ -14,6 +14,7 @@ of exiting -- it degrades, it does not crash.
 
     python assignment1_react_agent.py "what is 12 * (7 + 3)?"
     python assignment1_react_agent.py "who is the CEO of Acme Corp?"
+    python assignment1_react_agent.py "what is 100 / 0?"
     python assignment1_react_agent.py --demo "what is 12 * (7 + 3)?"   # force offline mode
 """
 
@@ -178,6 +179,17 @@ def call_offline_demo(messages):
     # time step > 0, and branching on that sent the arithmetic query down the
     # search path after its deliberate retry. Caught by running this file.
     original_question = messages[0]["content"] if messages else ""
+    if "0" in original_question and "/" in original_question:
+        # Genuine tool EXECUTION error, distinct from the malformed-argument
+        # case below: the arguments are well-formed (correct key, right
+        # type), the tool itself fails (ZeroDivisionError inside
+        # _safe_eval). Demonstrates that the loop reports the failure
+        # rather than crashing, even with no malformed input involved.
+        if step == 0:
+            return 'Thought: I need to compute this division.\nAction: calculator\nAction Input: {"expression": "100 / 0"}'
+        return ("Thought: The tool reported the expression is undefined; I cannot "
+               "recover a numeric answer.\nFinal Answer: 100 / 0 is undefined "
+               "(division by zero); no result.")
     if "*" in original_question or "12" in original_question:
         if step == 0:
             return 'Thought: I need to compute this expression.\nAction: calculator\nAction Input: {"expresion": "12 * (7 + 3)"}'

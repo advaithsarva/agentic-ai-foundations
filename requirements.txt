@@ -1,0 +1,6 @@
+# Both scripts run on the standard library alone with no API key (offline
+# demo mode). Nothing here is required to run either file.
+#
+# Optional, for assignment2_memory_reflexion_agent.py's real vector-database
+# backend (falls back to a JSON-file store if not installed):
+chromadb>=0.5
