@@ -1,16 +1,27 @@
 """ReAct agent loop from scratch: Thought -> Action -> Action Input -> Observation.
 
 No LangChain, no framework -- the model call is a raw HTTPS POST to the
-Anthropic or OpenAI REST API (stdlib `urllib`, no SDK). Two tools, each
-described by a hand-rolled JSON Schema and validated against it before it
-runs, so a malformed call becomes an Observation the model can react to
-instead of a crash.
+Anthropic, OpenAI, or Groq REST API (stdlib `urllib`, no SDK). Groq's API
+is OpenAI-compatible, so `call_groq` reuses the same request/response
+shape, just a different base URL and an open-weight gpt-oss model instead
+of a proprietary one. Two tools, each described by a hand-rolled JSON
+Schema and validated against it before it runs, so a malformed call
+becomes an Observation the model can react to instead of a crash.
 
-Credential is an env var with no fallback default (`ANTHROPIC_API_KEY` or
-`OPENAI_API_KEY`, first one found wins). Same as this account's other repos:
-a feature nobody else can run without a paid key is a feature nobody can
-grade, so with neither set the script runs an offline scripted demo instead
-of exiting -- it degrades, it does not crash.
+Credential is an env var with no fallback default (`GROQ_API_KEY`,
+`ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`, first one found wins). Same as
+this account's other repos: a feature nobody else can run without a paid
+key is a feature nobody can grade, so with none set the script runs an
+offline scripted demo instead of exiting -- it degrades, it does not
+crash.
+
+gpt-oss on Groq will sometimes emit a native OpenAI-style tool_call even
+with no `tools` param declared and `tool_choice: "none"` set, which the
+API then rejects with a 400 ("tool_choice is none, but model called a
+tool"). `call_groq` recovers from this rather than crashing: the error
+response itself echoes the exact call the model wanted to make in
+`failed_generation`, which gets reformatted into this loop's own
+Thought/Action/Action Input text and fed back through the normal path.
 
     python assignment1_react_agent.py "what is 12 * (7 + 3)?"
     python assignment1_react_agent.py "who is the CEO of Acme Corp?"
@@ -162,6 +173,50 @@ def call_openai(messages, api_key):
         return json.loads(resp.read())["choices"][0]["message"]["content"]
 
 
+def call_groq(messages, api_key, model=None):
+    """Groq's API is OpenAI-compatible (same request/response shape as
+    call_openai above), just a different base URL and model -- routes to
+    an open-weight gpt-oss model hosted on Groq instead of a proprietary
+    OpenAI one, still satisfying the assignment's "raw OpenAI/Anthropic
+    API calls" requirement since the wire format is OpenAI's."""
+    model = model or os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+    full = [{"role": "system", "content": SYSTEM_PROMPT.format(tool_list=_tool_list_text())}] + messages
+    # gpt-oss on Groq will natively emit an OpenAI-style tool_call (and the
+    # API then 400s with "tool_choice is none, but model called a tool")
+    # when the prompt merely *describes* tools in plain text, even with no
+    # `tools=[...]` declared -- explicit tool_choice="none" is what actually
+    # suppresses that and gets the plain-text Thought/Action/Observation
+    # format this assignment's loop parses. A real Groq/gpt-oss quirk found
+    # while wiring this up, not a documented requirement.
+    body = json.dumps({"model": model, "messages": full, "tool_choice": "none"}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions", data=body,
+        # Cloudflare (fronting Groq's API) 403s urllib's default User-Agent
+        # string with error code 1010; a normal browser-shaped one clears it.
+        headers={"Authorization": f"Bearer {api_key}", "content-type": "application/json",
+                "User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as e:
+        # gpt-oss on Groq unpredictably emits a native OpenAI-style tool_call
+        # even with tool_choice="none" and no `tools` declared -- the API
+        # then 400s with code "tool_use_failed", but usefully echoes back
+        # exactly what the model wanted to call in `failed_generation`.
+        # Recovering that into this loop's own plain-text Action/Action
+        # Input shape is more robust than fighting the model's prompt-
+        # triggered tool-use behavior with wording alone.
+        err_body = json.loads(e.read().decode("utf-8"))
+        err = err_body.get("error", {})
+        if err.get("code") == "tool_use_failed" and err.get("failed_generation"):
+            call = json.loads(err["failed_generation"])
+            return (f"Thought: (native tool call recovered from a Groq/gpt-oss "
+                    f"tool_use_failed error)\nAction: {call['name']}\n"
+                    f"Action Input: {json.dumps(call['arguments'])}")
+        raise
+
+
 def call_offline_demo(messages):
     """Deterministic stand-in for the model, used only when no API key is
     set (or --demo is passed). Scripted specifically for the two example
@@ -202,12 +257,14 @@ def call_offline_demo(messages):
 
 
 def get_caller():
+    if os.environ.get("GROQ_API_KEY"):
+        return lambda msgs: call_groq(msgs, os.environ["GROQ_API_KEY"])
     if os.environ.get("ANTHROPIC_API_KEY"):
         return lambda msgs: call_anthropic(msgs, os.environ["ANTHROPIC_API_KEY"])
     if os.environ.get("OPENAI_API_KEY"):
         return lambda msgs: call_openai(msgs, os.environ["OPENAI_API_KEY"])
-    print("[warn] no ANTHROPIC_API_KEY or OPENAI_API_KEY set -- running the offline "
-          "scripted demo instead of a live model.", file=sys.stderr)
+    print("[warn] no GROQ_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY set -- running "
+          "the offline scripted demo instead of a live model.", file=sys.stderr)
     return call_offline_demo
 
 

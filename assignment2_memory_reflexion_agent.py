@@ -263,6 +263,23 @@ def call_openai(prompt, api_key):
         return json.loads(resp.read())["choices"][0]["message"]["content"]
 
 
+def call_groq(prompt, api_key, model=None):
+    """Groq's API is OpenAI-compatible -- same shape as call_openai above,
+    routed to an open-weight gpt-oss model instead of a proprietary one."""
+    model = model or os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+    body = json.dumps({"model": model, "tool_choice": "none",
+                       "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions", data=body,
+        # Cloudflare (fronting Groq's API) 403s urllib's default User-Agent
+        # string with error code 1010; a normal browser-shaped one clears it.
+        headers={"Authorization": f"Bearer {api_key}", "content-type": "application/json",
+                "User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())["choices"][0]["message"]["content"]
+
+
 def call_offline_patch(_prompt):
     """Scripted fix for the one bug this file ships (see
     `_BUGGY_FUNCTION_SOURCE`), used only without a live API key."""
@@ -274,12 +291,14 @@ def call_offline_patch(_prompt):
 
 
 def get_patch_caller():
+    if os.environ.get("GROQ_API_KEY"):
+        return lambda p: call_groq(p, os.environ["GROQ_API_KEY"])
     if os.environ.get("ANTHROPIC_API_KEY"):
         return lambda p: call_anthropic(p, os.environ["ANTHROPIC_API_KEY"])
     if os.environ.get("OPENAI_API_KEY"):
         return lambda p: call_openai(p, os.environ["OPENAI_API_KEY"])
-    print("[warn] no ANTHROPIC_API_KEY or OPENAI_API_KEY set -- using the scripted "
-          "offline patch instead of a live model.", file=sys.stderr)
+    print("[warn] no GROQ_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY set -- using "
+          "the scripted offline patch instead of a live model.", file=sys.stderr)
     return call_offline_patch
 
 
