@@ -19,11 +19,13 @@
    or a step budget runs out.
 
 Same raw-HTTPS-call / no-SDK / no-framework approach as assignment 1, and the
-same offline fallback when no `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` is set.
+same offline fallback when no `GROQ_API_KEY` / `ANTHROPIC_API_KEY` /
+`OPENAI_API_KEY` is set.
 
-    python assignment2_memory_reflexion_agent.py memory-demo
+    python assignment2_memory_reflexion_agent.py memory-demo    # session 1: store turns
+    python assignment2_memory_reflexion_agent.py recall-demo    # session 2: new process, recall + answer
     python assignment2_memory_reflexion_agent.py reflexion-demo
-    python assignment2_memory_reflexion_agent.py --demo memory-demo       # force offline mode
+    python assignment2_memory_reflexion_agent.py --demo recall-demo       # force offline mode
 """
 
 import hashlib
@@ -81,6 +83,9 @@ class Memory:
     def add(self, role, text):
         self.turns.append({"role": role, "text": text, "vec": _embed(text)})
 
+    def count(self):
+        return len(self.turns)
+
     def search(self, query, k=3):
         """Top-k most similar past turns to `query`, most similar first."""
         q = _embed(query)
@@ -125,6 +130,9 @@ class ChromaMemory:
 
     def save(self):
         pass  # PersistentClient writes through on every add(); nothing to flush
+
+    def count(self):
+        return self._collection.count()
 
     def search(self, query, k=3):
         if self._collection.count() == 0:
@@ -290,16 +298,54 @@ def call_offline_patch(_prompt):
            "    return total / len(numbers)\n")
 
 
-def get_patch_caller():
+def _live_caller():
+    """prompt -> text via whichever provider key is set, or None."""
     if os.environ.get("GROQ_API_KEY"):
         return lambda p: call_groq(p, os.environ["GROQ_API_KEY"])
     if os.environ.get("ANTHROPIC_API_KEY"):
         return lambda p: call_anthropic(p, os.environ["ANTHROPIC_API_KEY"])
     if os.environ.get("OPENAI_API_KEY"):
         return lambda p: call_openai(p, os.environ["OPENAI_API_KEY"])
+    return None
+
+
+def get_patch_caller():
+    caller = _live_caller()
+    if caller:
+        return caller
     print("[warn] no GROQ_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY set -- using "
           "the scripted offline patch instead of a live model.", file=sys.stderr)
     return call_offline_patch
+
+
+def recall_demo(demo=False):
+    """Session 2. Run as a separate process AFTER memory-demo: nothing is
+    added here, so everything it recalls was read back from the on-disk
+    store -- the "persistent memory across multi-turn sessions" half of the
+    assignment, which memory-demo alone (one process) can't show. The
+    recalled turns are then given to the model as context for its answer."""
+    mem = get_memory()
+    n = mem.count()
+    print(f"session 2: {n} past turns loaded from the persistent store ({type(mem).__name__})")
+    if n == 0:
+        print("nothing stored yet -- run memory-demo first", file=sys.stderr)
+        return False
+    query = "can you suggest a snack recipe for me?"
+    hits = mem.search(query, k=2)
+    print(f"query: {query!r}\nrecalled from earlier sessions:")
+    for h in hits:
+        print(f"  [{h['score']}] ({h['role']}) {h['text']}")
+    context = "\n".join(f"- {h['text']}" for h in hits)
+    prompt = ("You are a helpful assistant. Things this user told you in earlier sessions:\n"
+              f"{context}\n\nUser: {query}\nReply in at most two sentences.")
+    caller = None if demo else _live_caller()
+    if caller:
+        answer = caller(prompt)
+    else:
+        answer = ("Try apple slices with sunflower-seed butter -- the same crunch as "
+                  "peanut butter, with no peanuts, since you mentioned your allergy.")
+    print(f"answer:\n  {answer.strip()}")
+    return True
 
 
 def reflexion_fix(source, fn_name, test_cases, caller, max_steps=MAX_REFLEXION_STEPS):
@@ -339,9 +385,12 @@ def main(argv=None):
     if command == "memory-demo":
         memory_demo()
         return 0
+    if command == "recall-demo":
+        return 0 if recall_demo(demo=demo) else 1
     if command == "reflexion-demo":
         return 0 if reflexion_demo(demo=demo) else 1
-    print(f"unknown command {command!r}; use memory-demo or reflexion-demo", file=sys.stderr)
+    print(f"unknown command {command!r}; use memory-demo, recall-demo or reflexion-demo",
+          file=sys.stderr)
     return 2
 
 
