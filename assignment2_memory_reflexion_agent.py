@@ -395,4 +395,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # live model answers can contain characters a cp1252 Windows console can't print
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())
